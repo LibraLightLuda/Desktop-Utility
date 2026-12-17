@@ -25,7 +25,7 @@ class TimingTests(unittest.TestCase):
 
     def test_invalid_values(self):
         for values in (('', '12', '30'), ('nan', '12', '30'), ('2', 'inf', '30'),
-                       ('0', '12', '30'), ('2', '-1', '30'), ('2', '12', '100'),
+                       ('-1', '12', '30'), ('2', '-1', '30'), ('2', '12', '100'),
                        ('2', '12', '-1'), ('86400001', '12', '30')):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 macro.parse_timing(*values)
@@ -146,6 +146,25 @@ class InputTests(unittest.TestCase):
         app._stop_event.clear()
         app._run_id = 2
         self.assertFalse(macro.MacroApp._interruptible_sleep(app, 12, 1))
+
+    def test_fg_worker_sends_no_keys_if_either_delay_is_zero(self):
+        app = self.app
+        app._run_event = threading.Event()
+        app._run_id = 1
+        app.selected_hwnd, app.selected_pid = 100, 50
+        for delays in ((0, 12), (2, 0), (0, 0)):
+            with self.subTest(delays=delays):
+                app._run_event.set()
+                app._stop_event.clear()
+                app._timing = (*delays, 0)
+                with (
+                    patch.object(app, '_send_if_running', side_effect=lambda *args: app._stop_event.set()) as send,
+                    patch.object(app, '_interruptible_sleep', side_effect=lambda *args: app._stop_event.set()) as wait,
+                ):
+                    app.macro_loop()
+                send.assert_not_called()
+                wait.assert_called_once_with(.1, 1)
+                self.assertEqual(app._completed_cycles, 0)
 
     def test_aux_only_starts_immediately_and_stops_at_count_limit(self):
         app = self.app
@@ -557,6 +576,10 @@ class DesktopSmokeTests(unittest.TestCase):
         worker = patch.object(macro.MacroApp, 'macro_loop', return_value=None)
         worker.start()
         self.addCleanup(worker.stop)
+        self.shipped_presets = macro.BUILTIN_C_PRESETS
+        presets = patch.object(macro, 'BUILTIN_C_PRESETS', {macro.DEFAULT_C_PRESET: {}})
+        presets.start()
+        self.addCleanup(presets.stop)
         self.root = tk.Tk()
         self.app = macro.MacroApp(self.root)
         self.root.update()
@@ -592,11 +615,14 @@ class DesktopSmokeTests(unittest.TestCase):
         self.assertFalse(self.root.attributes('-topmost'))
         self.assertFalse(app.click_enabled.get())
         self.assertFalse(app.cursor_enabled.get())
-        self.assertEqual((app.cursor_interval_seconds.get(), app.cursor_duration_seconds.get()), ('30', '3'))
+        self.assertEqual((app.cursor_interval_seconds.get(), app.cursor_duration_seconds.get()), ('15', '2'))
+        self.assertEqual(app.cursor_random_percent.get(), '15')
         self.assertFalse(app.time_limit_enabled.get())
         self.assertFalse(app.cycle_limit_enabled.get())
         self.assertEqual(app.click_minutes.get(), '30')
+        self.assertEqual(app.click_unit.get(), '분')
         self.assertEqual(app.click_delay_seconds.get(), '10')
+        self.assertEqual(app.click_random_percent.get(), '20')
         self.assertEqual(app.target_process.get(), 'Lost Ark')
         self.assertEqual((app.f_to_g_ms.get(), app.g_to_f_ms.get(), app.random_percent.get()), ('800', '10000', '30'))
         self.assertEqual((app.macro_mode.get(), app.c_interval_ms.get(), app.c_random_percent.get()),
@@ -627,58 +653,71 @@ class DesktopSmokeTests(unittest.TestCase):
             app.pause_macro()
             self.assertIsNone(app._block_running_shortcuts(Mock(keysym='v')))
 
-    def test_cursor_option_schedules_first_cycle_in_c_mode_and_cancels_on_pause(self):
+    def test_shared_cursor_option_schedules_in_all_modes_and_cancels_on_pause(self):
         app = self.app
         app.cursor_enabled.set(True)
         app.cursor_duration_seconds.set('31')
         with patch.object(macro, 'matching_windows', return_value=[(100, 50, 'Lost Ark')]), \
                 patch.object(macro.win32api, 'SetCursorPos') as move:
             app.start_macro()
-            self.assertTrue(app._run_event.is_set())
-            self.assertIsNone(app._cursor_after_id)
-            app.pause_macro()
-            app.macro_mode.set('c')
-            app.start_macro()
             self.assertFalse(app._run_event.is_set())
-            app.cursor_duration_seconds.set('3')
-            app.c_random_percent.set('0')
-            with patch.object(self.root, 'after', wraps=self.root.after) as later:
-                app.start_macro()
-                run_id = app._run_id
-                later.assert_any_call(30000, app._begin_cursor_move, run_id, 30, 3)
-            timer = app._cursor_after_id
-            self.assertIn(timer, self.root.tk.call('after', 'info'))
-            app.pause_macro()
-            self.assertNotIn(timer, self.root.tk.call('after', 'info'))
-            app._begin_cursor_move(run_id, 30, 3)
+            app.cursor_interval_seconds.set('0.75')
+            app.cursor_duration_seconds.set('0.125')
+            app.cursor_random_percent.set('0')
+            for mode in ('fg', 'c', 'off'):
+                with self.subTest(mode=mode), patch.object(self.root, 'after', wraps=self.root.after) as later:
+                    app.macro_mode.set(mode)
+                    app.start_macro()
+                    run_id = app._run_id
+                    later.assert_any_call(750, app._begin_cursor_move, run_id, .75, .125)
+                    timer = app._cursor_after_id
+                    self.assertIn(timer, self.root.tk.call('after', 'info'))
+                    app.pause_macro()
+                    self.assertNotIn(timer, self.root.tk.call('after', 'info'))
+                    app._begin_cursor_move(run_id, .75, .125)
             move.assert_not_called()
 
-    def test_cursor_path_alternates_bend_and_turns_inward_at_screen_edges(self):
+    def test_cursor_path_bends_gently_and_stays_inside_the_monitor(self):
         bounds = (0, 0, 1000, 800)
         cases = (
-            ((100, 400), (900, 400), (1, -1), lambda first, last: first > 400 > last),
-            ((100, 0), (900, 0), (-1, -1), lambda first, last: first > 0 and last > 0),
-            ((100, 400), (900, 400), (1, 1), lambda first, last: first > 400 and last > 400),
+            ((100, 400), (900, 400), 1, (430, 448)),
+            ((100, 400), (900, 400), -1, (352, 370)),
+            ((100, 0), (900, 0), -1, (30, 48)),
+            ((100, 400), (132, 400), 1, (401, 404)),
         )
-        for origin, destination, directions, check in cases:
+        for origin, destination, direction, (low, high) in cases:
             with (
-                self.subTest(origin=origin, directions=directions),
+                self.subTest(origin=origin, destination=destination, direction=direction),
                 patch.object(macro.random, 'randrange', side_effect=destination),
-                patch.object(macro.random, 'choice', side_effect=directions),
-                patch.object(macro.random, 'uniform', return_value=.3),
+                patch.object(macro.random, 'choice', return_value=direction),
+                patch.object(macro.random, 'uniform', side_effect=(.15, -.18, .36)),
             ):
                 path = macro.cursor_path(origin, bounds)
-                points = [macro.cursor_position(path, step / 20) for step in range(21)]
+                points = [macro.cursor_position(path, step / 100) for step in range(101)]
                 self.assertEqual((points[0], points[-1]), (origin, destination))
-                self.assertTrue(check(points[5][1], points[15][1]))
+                peak = max(y for _, y in points) if low >= origin[1] else min(y for _, y in points)
+                self.assertTrue(low <= peak <= high, peak)
+                self.assertEqual([x for x, _ in points], sorted(x for x, _ in points))
                 self.assertTrue(all(0 <= x < 1000 and 0 <= y < 800 for x, y in points))
+
+    def test_cursor_speed_peaks_early_and_tapers_into_the_destination(self):
+        path = macro.CursorPath(((0, 0), (260, 0), (550, 0), (850, 0), (1000, 0)), .36)
+        positions = [macro.cursor_position(path, step / 20)[0] for step in range(21)]
+        speeds = [end - start for start, end in zip(positions, positions[1:])]
+        peak = speeds.index(max(speeds))
+        self.assertEqual((positions[0], positions[-1]), (0, 1000))
+        self.assertTrue(5 <= peak < 10)
+        self.assertEqual(speeds[:peak], sorted(speeds[:peak]))
+        self.assertEqual(speeds[peak:], sorted(speeds[peak:], reverse=True))
+        self.assertLess(speeds[0], 5)
+        self.assertLess(speeds[-1], 5)
 
     def test_cursor_moves_by_curve_in_monitor_and_user_can_cancel_a_move(self):
         app = self.app
         app.macro_mode.set('c')
         self.prepare_run()
-        path = ((-500, 0), (-370, 100), (-230, 100), (-100, 0))
-        cursor = [path[0]]
+        path = macro.CursorPath(((-500, 0), (-400, 100), (-300, 100), (-160, 0), (-100, 0)), .36)
+        cursor = [path.points[0]]
         now = [100.0]
         button_state = [0]
 
@@ -700,19 +739,20 @@ class DesktopSmokeTests(unittest.TestCase):
                 patch.object(macro, 'random_delay', side_effect=lambda interval, spread: interval), \
                 patch.object(self.root, 'after', return_value='cursor-test') as later:
             app._begin_cursor_move(app._run_id, 30, 3)
-            choose.assert_called_once_with(path[0], (-600, -10, 0, 300), center=False)
+            choose.assert_called_once_with(path.points[0], (-600, -10, 0, 300), center=False)
             set_cursor.assert_not_called()
+            self.assertEqual(later.call_args.args[0], 8)
             for timestamp in (100.75, 101.5, 102.25, 103.0):
                 advance(later, timestamp)
-            points = [path[0], *[call.args[0] for call in set_cursor.call_args_list]]
+            points = [path.points[0], *[call.args[0] for call in set_cursor.call_args_list]]
             distances = [b[0] - a[0] for a, b in zip(points, points[1:])]
             self.assertLess(distances[0], distances[1])
             self.assertLess(distances[-1], distances[-2])
             self.assertGreater(points[2][1], 0)
-            self.assertEqual(points[-1], path[-1])
+            self.assertEqual(points[-1], path.points[-1])
             later.assert_called_with(27000, app._begin_cursor_move, app._run_id, 30, 3)
             set_cursor.reset_mock()
-            cursor[0] = path[0]
+            cursor[0] = path.points[0]
             advance(later, 130)
             cursor[0] = (-321, 15)
             advance(later, 131)
@@ -730,6 +770,7 @@ class DesktopSmokeTests(unittest.TestCase):
         self.prepare_run()
         app._run_mode = 'c'
         app._timing = (.15, .20, (), None)
+        app._cursor_spread = .2
         now = [0.0]
         cursor = [(-25, 100)]
         bounds = (-600, -300, 300, 600)
@@ -780,6 +821,7 @@ class DesktopSmokeTests(unittest.TestCase):
 
     def test_optional_click_delayed_repeat_and_pause_cancel(self):
         app = self.app
+        app.click_random_percent.set('0')
         app._stop_event.set()
         app.click_minutes.set('bad')
         with patch.object(macro, 'matching_windows', return_value=[(100, 10, 'Lost Ark')]):
@@ -822,6 +864,78 @@ class DesktopSmokeTests(unittest.TestCase):
                 schedule.assert_any_call(2500, app._click_due, app._run_id)
             app.pause_macro()
 
+    def test_zero_fg_delay_and_seconds_interval_run_clicks_only(self):
+        app = self.app
+        app.click_random_percent.set('0')
+        app.f_to_g_ms.set('0')
+        app.random_percent.set('unused')
+        app.cycle_limit_enabled.set(True)
+        app.click_minutes.set('45')
+        app.click_unit_menu['menu'].invoke(1)
+        self.assertEqual(app.click_entry.get(), '30')
+        app.click_entry.delete(0, tk.END)
+        app.click_entry.insert(0, '2.75')
+        app.click_unit_menu['menu'].invoke(0)
+        self.assertEqual(app.click_entry.get(), '45')
+        app.click_unit_menu['menu'].invoke(1)
+        self.assertEqual(app.click_entry.get(), '2.75')
+
+        with patch.object(macro, 'matching_windows', return_value=[(100, 50, 'Lost Ark')]):
+            app.start_macro()
+            self.assertFalse(app._run_event.is_set())
+            app.click_enabled.set(True)
+            with patch.object(self.root, 'after', wraps=self.root.after) as schedule:
+                app.start_macro()
+                schedule.assert_any_call(10000, app._click_due, app._run_id)
+
+        self.assertTrue(app._run_event.is_set())
+        self.assertEqual(app._timing, (0, 10, 0))
+        self.assertIsNone(app._next_key)
+        self.assertIsNone(app._key_due)
+        self.assertIsNone(app._cycle_limit)
+        self.assertIn('키 입력 꺼짐', app.status_text.get())
+        self.assertEqual(app.click_unit_menu['state'], 'disabled')
+        app._cancel_click()
+        with (
+            patch.object(macro, 'target_point_matches', return_value=True),
+            patch.object(macro, 'click_at_cursor', return_value=True) as click,
+            patch.object(self.root, 'after', wraps=self.root.after) as schedule,
+        ):
+            app._click_due(app._run_id)
+            schedule.assert_any_call(2750, app._click_due, app._run_id)
+            click.assert_called_once()
+        app.pause_macro()
+        self.assertIsNone(app._click_after_id)
+        self.assertEqual(app.click_unit_menu['state'], 'normal')
+
+    def test_random_click_interval_is_resampled_after_the_fixed_first_delay(self):
+        app = self.app
+        app.click_enabled.set(True)
+        app.click_unit.set('초')
+        app.click_seconds.set('0.625')
+        app.click_delay_seconds.set('0.125')
+        with patch.object(macro, 'matching_windows', return_value=[(100, 50, 'Lost Ark')]):
+            app.click_random_percent.set('100')
+            app.start_macro()
+            self.assertFalse(app._run_event.is_set())
+            app.click_random_percent.set('12.5')
+            with (
+                patch.object(macro.random, 'uniform', side_effect=[.875, 1.125]) as draw,
+                patch.object(self.root, 'after', wraps=self.root.after) as schedule,
+                patch.object(macro, 'target_point_matches', return_value=True),
+                patch.object(macro, 'click_at_cursor', return_value=True) as click,
+            ):
+                app.start_macro()
+                run_id = app._run_id
+                schedule.assert_any_call(125, app._click_due, run_id)
+                draw.assert_not_called()
+                for expected_ms in (547, 703):
+                    app._cancel_click()
+                    app._click_due(run_id)
+                    schedule.assert_any_call(expected_ms, app._click_due, run_id)
+                self.assertEqual(draw.call_args_list, [unittest.mock.call(.875, 1.125)] * 2)
+                self.assertEqual(click.call_count, 2)
+
     def test_saved_click_position_is_reused_when_cursor_moves(self):
         app = self.app
         with patch.object(macro, 'target_point_matches', return_value=True), patch.object(app, '_running', return_value=True), patch.object(macro.win32api, 'GetCursorPos', return_value=(-120, 250)) as cursor, patch.object(macro, 'click_at_cursor', side_effect=[False, True, True]) as click:
@@ -839,18 +953,20 @@ class DesktopSmokeTests(unittest.TestCase):
             self.assertEqual(app._click_position, (-120, 250))
             app._cancel_click()
 
-    def test_c_mode_uses_auto_stop_without_enabling_fg_or_mouse(self):
+    def test_c_mode_uses_auto_stop_and_can_run_clicks_together(self):
         app = self.app
         app.macro_mode.set('c')
         app.f_to_g_ms.set('invalid')
-        app.click_enabled.set(True)
         app.click_minutes.set('invalid')
+        app.click_delay_seconds.set('0.25')
         app.time_limit_enabled.set(True)
         app.cycle_limit_enabled.set(True)
-        self.assertEqual(app.click_checkbox['state'], 'disabled')
+        self.assertEqual(app.click_checkbox['state'], 'normal')
+        self.assertTrue(app._mouse_frame.winfo_manager())
         self.assertEqual(app._c_controls[0]['state'], 'normal')
         with patch.object(macro, 'matching_windows', return_value=[(100, 50, 'Lost Ark')]), \
-                patch.object(app, '_schedule_click') as schedule, \
+                patch.object(app, '_schedule_click', wraps=app._schedule_click) as schedule, \
+                patch.object(macro, 'target_point_matches', return_value=True), \
                 patch.object(macro, 'click_at_cursor') as click:
             app.c_random_percent.set('100')
             app.start_macro()
@@ -863,15 +979,51 @@ class DesktopSmokeTests(unittest.TestCase):
             self.assertGreater(app._time_deadline, time.monotonic())
             self.assertEqual(app._cycle_limit, 100)
             self.assertIsNone(app._click_after_id)
-            app._click_due(app._run_id)
             schedule.assert_not_called()
             click.assert_not_called()
             app.pause_macro()
+            app.click_enabled.set(True)
+            app.start_macro()
+            self.assertFalse(app._run_event.is_set())
+            app.click_minutes.set('0.125')
+            app.start_macro()
+            run_id = app._run_id
+            schedule.assert_called_once_with(250, run_id)
+            app._cancel_click()
+            app._click_due(run_id)
+            click.assert_called_once()
+            self.assertEqual(app._run_mode, 'c')
+            app.pause_macro()
         self.assertEqual(app._c_controls[0]['state'], 'normal')
-        self.assertEqual(app.click_checkbox['state'], 'disabled')
+        self.assertEqual(app.click_checkbox['state'], 'normal')
         app.macro_mode.set('fg')
         self.assertTrue(app.click_enabled.get())
         self.assertEqual(app.click_checkbox['state'], 'normal')
+
+    def test_click_only_mode_ignores_key_fields_and_keeps_fractional_settings(self):
+        app = self.app
+        app.macro_mode.set('off')
+        app.f_to_g_ms.set('invalid')
+        app.c_interval_ms.set('invalid')
+        app.cycle_limit_enabled.set(True)
+        app.cycle_limit_count.set('invalid')
+        app.click_enabled.set(True)
+        app.click_delay_seconds.set('0.125')
+        app.click_random_percent.set('2.75')
+        app.time_limit_enabled.set(True)
+        app.time_limit_minutes.set('0.0125')
+        with patch.object(macro, 'matching_windows', return_value=[(100, 50, 'Lost Ark')]), \
+                patch.object(macro.time, 'monotonic', return_value=100):
+            app.start_macro()
+            self.assertTrue(app._run_event.is_set())
+            self.assertEqual(app._click_due_at, 100.125)
+            self.assertEqual(app._time_deadline, 100.75)
+            self.assertIsNone(app._cycle_limit)
+            app.pause_macro()
+        self.reload_app()
+        self.assertEqual((self.app.macro_mode.get(), self.app.click_delay_seconds.get(),
+                          self.app.click_random_percent.get(), self.app.time_limit_minutes.get()),
+                         ('off', '0.125', '2.75', '0.0125'))
 
     def prepare_run(self, run_id=10):
         self.app._run_id = run_id
@@ -982,7 +1134,7 @@ class DesktopSmokeTests(unittest.TestCase):
         with patch.object(macro.time, 'monotonic', return_value=101):
             app._render_status()
         text = app.status_text.get()
-        for value in ('PID 50', 'G: 1.0초', '클릭 9.0초', '3회', '59.0초'):
+        for value in ('PID 50', 'G: 1.000초', '클릭 9.000초', '3회', '59.000초'):
             self.assertIn(value, text)
         self.root.update_idletasks()
         shown_controls = [control for control in app.setting_controls if control not in app._c_controls]
@@ -1038,10 +1190,10 @@ class DesktopSmokeTests(unittest.TestCase):
     def test_last_settings_round_trip_on_close_without_starting(self):
         app = self.app
         values = {
-            'target_process': 'LOST ARK', 'f_to_g_ms': '1234',
+            'target_process': 'LOST ARK', 'f_to_g_ms': '0',
             'g_to_f_ms': '15000', 'random_percent': '12.5',
-            'click_enabled': True, 'click_minutes': '45',
-            'click_delay_seconds': '7.5', 'time_limit_enabled': True,
+            'click_enabled': True, 'click_minutes': '45', 'click_seconds': '12.5', 'click_unit': '초',
+            'click_delay_seconds': '7.5', 'click_random_percent': '17.5', 'time_limit_enabled': True,
             'time_limit_minutes': '90', 'cycle_limit_enabled': True,
             'cycle_limit_count': '200',
             'macro_mode': 'c', 'c_interval_ms': '220', 'c_random_percent': '17',
@@ -1113,7 +1265,7 @@ class DesktopSmokeTests(unittest.TestCase):
         app._load_c_preset()
         self.assertEqual(app.c_extra_key.get(), 'd')
 
-    def test_preset_dropdown_auto_applies_and_saves_cursor_values_per_preset(self):
+    def test_preset_dropdown_changes_keys_and_keeps_shared_cursor_values(self):
         app = self.app
         app.macro_mode.set('c')
         app.c_extra_key.set('f')
@@ -1132,17 +1284,17 @@ class DesktopSmokeTests(unittest.TestCase):
         app._preset_menu.event_generate('<<ComboboxSelected>>')
         self.assertEqual((app.c_extra_key.get(), app.cursor_enabled.get(),
                           app.cursor_interval_seconds.get(), app.cursor_duration_seconds.get()),
-                         ('f', True, '15', '2'))
+                         ('f', False, '25', '1.5'))
 
         app.cursor_interval_seconds.set('18')
         app.cursor_duration_seconds.set('2.5')
         self.root.after(700, self.root.quit)
         self.root.mainloop()
-        settings = json.loads(app._settings_path.read_text(encoding='utf-8'))['c_presets']
-        self.assertEqual(settings[macro.DEFAULT_C_PRESET]['cursor_interval_seconds'], '18')
-        self.assertEqual(settings[macro.DEFAULT_C_PRESET]['cursor_duration_seconds'], '2.5')
-        self.assertEqual(settings[name]['cursor_interval_seconds'], '25')
-        self.assertEqual(settings[name]['cursor_duration_seconds'], '1.5')
+        settings = json.loads(app._settings_path.read_text(encoding='utf-8'))
+        self.assertEqual(settings['cursor_interval_seconds'], '18')
+        self.assertEqual(settings['cursor_duration_seconds'], '2.5')
+        for preset in settings['c_presets'].values():
+            self.assertFalse(any(field.startswith('cursor_') for field in preset))
 
         self.reload_app()
         app = self.app
@@ -1151,9 +1303,98 @@ class DesktopSmokeTests(unittest.TestCase):
         app._preset_menu.event_generate('<<ComboboxSelected>>')
         self.assertEqual((app.c_extra_key.get(), app.cursor_enabled.get(),
                           app.cursor_interval_seconds.get(), app.cursor_duration_seconds.get()),
-                         ('d', False, '25', '1.5'))
+                         ('d', False, '18', '2.5'))
 
-    def test_legacy_presets_keep_saved_cursor_values_when_fields_are_missing(self):
+    def test_shipped_presets_are_available_without_local_settings(self):
+        self.assertFalse(self.app._settings_path.exists())
+        with patch.object(macro, 'BUILTIN_C_PRESETS', self.shipped_presets):
+            self.reload_app()
+            app = self.app
+            self.assertEqual(set(app._preset_menu['values']), set(self.shipped_presets))
+            self.assertEqual(len(self.shipped_presets), 11)
+            self.assertEqual((app.c_interval_ms.get(), app.c_extra_slots.get(), app.c_extra_key_k.get()),
+                             ('500', '11', 'g'))
+            app.macro_mode.set('c')
+            for name in self.shipped_presets:
+                app._preset_menu.set(name)
+                app._preset_menu.event_generate('<<ComboboxSelected>>')
+                self.assertEqual(app._active_c_preset, name)
+                self.assertEqual((app.cursor_enabled.get(), app.cursor_interval_seconds.get(),
+                                  app.cursor_duration_seconds.get()), (False, '15', '2'))
+            self.root.geometry('640x600')
+            self.root.update_idletasks()
+            for widget in (app.click_checkbox, app._preset_menu, app.start_btn, app.log_console):
+                self.assertTrue(widget.winfo_viewable())
+                self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
+                                     self.root.winfo_rooty() + self.root.winfo_height())
+            app._preset_menu.set('인파')
+            app._preset_menu.event_generate('<<ComboboxSelected>>')
+            self.assertEqual((app.c_extra_slots.get(), app.c_extra_key_l.get()), ('12', 'Z'))
+            with patch.object(macro.messagebox, 'askyesno') as confirm:
+                app._delete_c_preset()
+            confirm.assert_not_called()
+
+    def test_delete_active_preset_restores_default_and_stays_deleted_after_restart(self):
+        app = self.app
+        app.macro_mode.set('c')
+        app.c_extra_key.set('f')
+        app.cursor_interval_seconds.set('15')
+        name = '삭제할 설정'
+        app._preset_name.set(name)
+        app._save_c_preset()
+        app._expand_aux_btn.invoke()
+        app.c_extra_key.set('d')
+        app.c_extra_key_c.set('v')
+        app.cursor_interval_seconds.set('25')
+        self.root.update_idletasks()
+        self.assertTrue(app._delete_preset_btn.winfo_viewable())
+        with patch.object(macro.messagebox, 'askyesno', return_value=True) as confirm:
+            app._delete_preset_btn.invoke()
+        self.assertIn(name, confirm.call_args.args[1])
+        self.assertEqual(app._preset_name.get(), macro.DEFAULT_C_PRESET)
+        self.assertEqual(tuple(app._preset_menu['values']), (macro.DEFAULT_C_PRESET,))
+        self.assertEqual((app.c_extra_key.get(), app.c_extra_slots.get(), app.c_extra_key_c.get(),
+                          app.cursor_interval_seconds.get()), ('f', '2', '', '25'))
+        saved = json.loads(app._settings_path.read_text(encoding='utf-8'))
+        self.assertNotIn(name, saved['c_presets'])
+        self.assertEqual((saved['c_extra_key'], saved['cursor_interval_seconds']), ('f', '25'))
+
+        self.root.after(650, self.root.quit)
+        self.root.mainloop()
+        self.reload_app()
+        self.assertEqual(tuple(self.app._preset_menu['values']), (macro.DEFAULT_C_PRESET,))
+        self.assertEqual((self.app.c_extra_key.get(), self.app.cursor_interval_seconds.get()), ('f', '25'))
+
+    def test_preset_deletion_protects_default_and_handles_cancel_and_save_failure(self):
+        app = self.app
+        app.macro_mode.set('c')
+        with patch.object(macro.messagebox, 'askyesno') as confirm:
+            app._delete_preset_btn.invoke()
+        confirm.assert_not_called()
+        self.assertIn(macro.DEFAULT_C_PRESET, app._c_presets)
+
+        name = '사용자 설정'
+        app._preset_name.set(name)
+        app._save_c_preset()
+        before = app._settings_path.read_bytes()
+        with patch.object(macro.messagebox, 'askyesno', return_value=False):
+            app._delete_preset_btn.invoke()
+        self.assertIn(name, app._c_presets)
+        self.assertEqual(app._settings_path.read_bytes(), before)
+
+        with (
+            patch.object(macro.messagebox, 'askyesno', return_value=True),
+            patch.object(macro.os, 'replace', side_effect=OSError('denied')),
+            patch.object(app, '_record_error') as record,
+        ):
+            app._delete_preset_btn.invoke()
+        record.assert_called_once()
+        self.assertIn(name, app._c_presets)
+        self.assertIn(name, app._preset_menu['values'])
+        self.assertEqual(app._preset_name.get(), name)
+        self.assertEqual(app._settings_path.read_bytes(), before)
+
+    def test_legacy_preset_cursor_fields_yield_to_existing_shared_settings(self):
         path = self.app._settings_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({
@@ -1175,7 +1416,7 @@ class DesktopSmokeTests(unittest.TestCase):
         app._preset_menu.event_generate('<<ComboboxSelected>>')
         self.assertEqual((app.c_extra_key.get(), app.cursor_enabled.get(),
                           app.cursor_interval_seconds.get(), app.cursor_duration_seconds.get()),
-                         ('d', True, '18', '2.5'))
+                         ('d', True, '21', '2.5'))
 
     def test_delete_row_compacts_slots_and_keeps_two_visible_after_reload(self):
         app = self.app
@@ -1396,7 +1637,8 @@ class DesktopSmokeTests(unittest.TestCase):
                     patch.object(macro.win32api, 'SetCursorPos', side_effect=lambda position: cursor.__setitem__(0, position)) as move, \
                     patch.object(macro.win32api, 'MonitorFromPoint', return_value=1), \
                     patch.object(macro.win32api, 'GetMonitorInfo', return_value={'Monitor': (0, 0, 999, 999)}), \
-                    patch.object(macro, 'cursor_path', return_value=((50, 50), (200, 600), (500, 450), (650, 650))):
+                    patch.object(macro, 'cursor_path', return_value=macro.CursorPath(
+                        ((50, 50), (200, 300), (350, 440), (560, 560), (650, 650)), .36)):
                 for key in ('F', 'G', 'C'):
                     self.assertTrue(self.app._send_if_running(hwnd, pid, key, self.app._run_id))
                     macro.win32gui.PumpWaitingMessages()
@@ -1453,14 +1695,21 @@ class MouseTests(unittest.TestCase):
     def test_interval_validation(self):
         self.assertEqual(macro.parse_click_interval('30'), 1800000)
         self.assertEqual(macro.parse_click_interval('1.5'), 90000)
-        for value in ('', 'nan', 'inf', '0', '-1', '.1', '10081'):
+        self.assertEqual(macro.parse_click_interval('1.5', '초'), 1500)
+        self.assertEqual(macro.parse_click_interval('0.125', '초'), 125)
+        self.assertEqual(macro.parse_click_interval('0.1'), 6000)
+        self.assertEqual(macro.parse_click_interval('604800', '초'), 604800000)
+        with self.assertRaises(ValueError):
+            macro.parse_click_interval('604801', '초')
+        for value in ('', 'nan', 'inf', '0', '-1', '.000001', '10081'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 macro.parse_click_interval(value)
 
     def test_first_delay_validation(self):
         self.assertEqual(macro.parse_click_delay('10'), 10000)
         self.assertEqual(macro.parse_click_delay('2.5'), 2500)
-        for value in ('', 'nan', 'inf', '0', '-1', '86401'):
+        self.assertEqual(macro.parse_click_delay('0.125'), 125)
+        for value in ('', 'nan', 'inf', '0', '-1', '.0001', '86401'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 macro.parse_click_delay(value)
 
